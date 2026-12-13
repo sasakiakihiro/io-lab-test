@@ -300,8 +300,12 @@ code{font-family:'IBM Plex Mono',ui-monospace,monospace;font-size:.88em}
     const n = D.n, nl = spec.model === 'nl', iv = spec.method === 'iv';
     const xs = XN.filter(x => !spec.x || spec.x[x] !== false);
     const one = Float64Array.from({ length: n }, () => 1);
-    const names = ['const', 'price'].concat(nl ? ['lis'] : [], xs);
-    const cols = [one, D.price].concat(nl ? [D.lis] : [], xs.map(x => D[x]));
+    // 年ダミー（最初の年を除く）。spec.yearFE のときだけ外生変数として末尾に付ける
+    const fe = spec.yearFE === true;
+    const yrs = fe ? Array.from(new Set(D.year)).sort((a, b) => a - b).slice(1) : [];
+    const yrCols = yrs.map(yv => Float64Array.from(D.year, v => v === yv ? 1 : 0));
+    const names = ['const', 'price'].concat(nl ? ['lis'] : [], xs, yrs.map(yv => 'yr' + yv));
+    const cols = [one, D.price].concat(nl ? [D.lis] : [], xs.map(x => D[x]), yrCols);
     const k = cols.length;
     const y = D.y;
     const out = { spec, names, n, k, xs };
@@ -313,12 +317,27 @@ code{font-family:'IBM Plex Mono',ui-monospace,monospace;font-size:.88em}
       const my = mean(y); let tss = 0; for (let t = 0; t < n; t++) tss += (y[t] - my) * (y[t] - my);
       out.r2adj = 1 - (r.rss / tss) * (n - 1) / (n - k);
     } else {
-      const exogCols = [one].concat(xs.map(x => D[x]));
+      const exogCols = [one].concat(xs.map(x => D[x]), yrCols);
       const ivAll = nl ? D.ivNest : D.ivLogit, ivNameAll = nl ? D.ivNestNames : D.ivLogitNames;
       // 全て0の操作変数（例：ネスト=メーカーのとき other_*）は落とす
       const keep = ivAll.map(c => c.some(v => v !== 0));
-      const ivs = ivAll.filter((_, i) => keep[i]);
-      const ivNames = ivNameAll.filter((_, i) => keep[i]);
+      let ivs = ivAll.filter((_, i) => keep[i]);
+      let ivNames = ivNameAll.filter((_, i) => keep[i]);
+      // 年ダミーなどと共線になる操作変数を落とす：既採用の列への射影の残差が元のノルムの 1e-8 倍以下なら除く
+      const ivDropped = [];
+      if (fe) {
+        const cur = exogCols.slice(), ivs2 = [], nm2 = [];
+        out.ivRelResid = [];
+        ivs.forEach((c, i) => {
+          let n2 = 0; for (let t = 0; t < n; t++) n2 += c[t] * c[t];
+          const rel = Math.sqrt(lsq(cur, c).rss / n2);
+          out.ivRelResid.push([ivNames[i], rel]);
+          if (rel <= 1e-8) ivDropped.push(ivNames[i]);
+          else { cur.push(c); ivs2.push(c); nm2.push(ivNames[i]); }
+        });
+        ivs = ivs2; ivNames = nm2;
+      }
+      out.ivDropped = ivDropped;
       const Z = exogCols.concat(ivs);
       const endogIdx = nl ? [1, 2] : [1];
       const Zinv = inv(cross(Z, Z));
@@ -366,7 +385,8 @@ code{font-family:'IBM Plex Mono',ui-monospace,monospace;font-size:.88em}
     // 構造残差 xi
     out.xi = e;
     out.resid = e;
-    out.label = (nl ? 'NL' : 'Logit') + '・' + (iv ? 'IV' : 'OLS');
+    out.label = (nl ? 'NL' : 'Logit') + '・' + (iv ? 'IV' : 'OLS') + (fe ? '＋年FE' : '');
+    out.yearFE = fe;
     out.key = (nl ? 'nl' : 'logit') + (iv ? 'iv' : 'ols');
     // 各観測の δ（平均効用部分、ξ を含む）= y - σ lis
     out.delta = Float64Array.from(D.y, (v, i) => v - out.sigma * (nl ? D.lis[i] : 0));
@@ -503,13 +523,14 @@ code{font-family:'IBM Plex Mono',ui-monospace,monospace;font-size:.88em}
     const xs = XN.filter(x => !spec.x || spec.x[x] !== false);
     const ysym = nl ? 'logit_share' : 'logit_share';
     const rhs = (nl ? ['log_inside_share'] : []).concat(xs);
-    if (!iv) return 'feols(' + ysym + ' ~ price + ' + rhs.join(' + ') + ', data = df, vcov = "hetero")';
+    const fe = spec.yearFE === true;
+    if (!iv) return 'feols(' + ysym + ' ~ price' + (rhs.length ? ' + ' + rhs.join(' + ') : '') + (fe ? ' | year' : '') + ', data = df, vcov = "hetero")';
     const endog = nl ? 'price + log_inside_share' : 'price';
     const ivs = nl ? ['iv_BLP_own_hppw_nest', 'iv_BLP_own_FuelEfficiency_nest', 'iv_BLP_own_size_nest', 'iv_BLP_other_hppw_nest', 'iv_BLP_other_FuelEfficiency_nest', 'iv_BLP_other_size_nest', 'iv_BLP_own_num_nest', 'iv_BLP_other_num_nest']
       : ['iv_BLP_own_hppw', 'iv_BLP_own_FuelEfficiency', 'iv_BLP_own_size', 'iv_BLP_other_hppw', 'iv_BLP_other_FuelEfficiency', 'iv_BLP_other_size'];
     const ivList = ivNamesUsed || ivs;
     const lhs = xs.length ? xs.join(' + ') : '1';
-    return 'feols(' + ysym + ' ~ ' + lhs + ' | 0 | ' + endog + ' ~ ' + ivList.join(' + ') + ', data = df, vcov = "hetero")';
+    return 'feols(' + ysym + ' ~ ' + lhs + ' | ' + (fe ? 'year' : '0') + ' | ' + endog + ' ~ ' + ivList.join(' + ') + ', data = df, vcov = "hetero")';
   }
 
   return { XN, MAKER_JA, NEST_LABEL, inv, solve, loadRows, prepare, estimate, ownElasticity, crossElasticity, market, shares, jacobian, revenueAt,
@@ -550,13 +571,13 @@ code{font-family:'IBM Plex Mono',ui-monospace,monospace;font-size:.88em}
   function mkEntry(spec, nest) {
     const nl = spec.model === 'nl';
     const nestUse = nl ? nest : 'Type';
-    const ck = [spec.model, spec.method, nestUse, xsOf(spec).join(',')].join('|');
+    const ck = [spec.model, spec.method, nestUse, xsOf(spec).join(','), spec.yearFE ? 'fe' : ''].join('|');
     if (entryCache[ck]) return entryCache[ck];
     const D = getD(nestUse);
     const est = Core.estimate(D, spec);
     const nx = xsOf(spec).length;
     const nestTag = nl && nestUse !== 'Type' ? '／ネスト=' + (nestUse === 'size3' ? 'サイズ' : 'メーカー') : '';
-    const label = (nl ? 'NL' : 'Logit') + '・' + (spec.method === 'iv' ? 'IV' : 'OLS') + nestTag + (nx < 3 ? '／X' + nx + '本' : '');
+    const label = (nl ? 'NL' : 'Logit') + '・' + (spec.method === 'iv' ? 'IV' : 'OLS') + (spec.yearFE ? '＋年FE' : '') + nestTag + (nx < 3 ? '／X' + nx + '本' : '');
     const e = { id: ++uid, ck, label, key: est.key, spec, nest: nestUse, D, est };
     entryCache[ck] = e;
     return e;
@@ -604,7 +625,7 @@ code{font-family:'IBM Plex Mono',ui-monospace,monospace;font-size:.88em}
 
   // ---------- タブ制御 ----------
   const tabs = ['data', 'estimate', 'elasticity', 'simulate', 'theory', 'questions'];
-  const S = { year: 0, model: 'logit', method: 'iv', nest: 'Type', x: Object.assign({}, allX), msg: '' };
+  const S = { year: 0, model: 'logit', method: 'iv', nest: 'Type', yearFE: false, x: Object.assign({}, allX), msg: '' };
   const dirty = {}; const built = {};
   const BUILD = {}, UPD = {};
   function onComp() { tabs.forEach(t => dirty[t] = true); }
@@ -662,6 +683,7 @@ code{font-family:'IBM Plex Mono',ui-monospace,monospace;font-size:.88em}
       h += '<tr><td>' + (NAME_JA[nm] || nm) + '</td>' + entries.map(e => { const i = e.est.names.indexOf(nm); return '<td class="n">' + (i < 0 ? '' : fmt(e.est.coef[i], 4) + e.est.stars[i]) + '</td>'; }).join('') + '</tr>';
       h += '<tr><td></td>' + entries.map(e => { const i = e.est.names.indexOf(nm); return '<td class="n note">' + (i < 0 ? '' : '(' + fmt(e.est.se[i], 4) + ')') + '</td>'; }).join('') + '</tr>';
     });
+    h += '<tr><td>年ダミー</td>' + entries.map(e => '<td class="n">' + (e.spec.yearFE ? 'あり' : '–') + '</td>').join('') + '</tr>';
     h += '<tr><td>N</td>' + entries.map(e => '<td class="n">' + e.est.n + '</td>').join('') + '</tr>';
     h += '<tr><td>自由度調整済みR²</td>' + entries.map(e => '<td class="n">' + (e.est.r2adj === undefined ? '—' : fmt(e.est.r2adj, 3)) + '</td>').join('') + '</tr>';
     h += '<tr><td>第1段F（price・全体）</td>' + entries.map(e => '<td class="n">' + (e.est.firstStage ? fmt(e.est.firstStage.price.Fall, 1) : '—') + '</td>').join('') + '</tr>';
@@ -669,7 +691,7 @@ code{font-family:'IBM Plex Mono',ui-monospace,monospace;font-size:.88em}
     if (entries.some(e => e.est.firstStage && e.est.firstStage.lis)) h += '<tr><td>第1段F（lis・除外IV）</td>' + entries.map(e => '<td class="n">' + (e.est.firstStage && e.est.firstStage.lis ? fmt(e.est.firstStage.lis.Fexcl, 1) : '—') + '</td>').join('') + '</tr>';
     return h + '</tbody></table><p class="note" style="margin:6px 0 0">括弧内は不均一分散に頑健な標準誤差（HC1）。* p&lt;0.1、** p&lt;0.05、*** p&lt;0.01。</p>';
   }
-  function curSpec() { return { model: S.model, method: S.method, x: Object.assign({}, S.x) }; }
+  function curSpec() { return { model: S.model, method: S.method, yearFE: !!S.yearFE, x: Object.assign({}, S.x) }; }
   BUILD.estimate = function () {
     $('#t-estimate').innerHTML =
       '<h2>推定</h2>' +
@@ -679,7 +701,8 @@ code{font-family:'IBM Plex Mono',ui-monospace,monospace;font-size:.88em}
       '<div class="card"><div class="row"><div class="seg" id="e-model"><button data-v="logit">Logit</button><button data-v="nl">Nested Logit</button></div>' +
       '<div class="seg" id="e-method"><button data-v="ols">OLS</button><button data-v="iv">IV（2SLS）</button></div></div>' +
       '<div class="row" id="e-nestrow"><label class="f">ネスト<select id="e-nest"><option value="Type">車種タイプ（Regular/KEI/Foreign）</option><option value="size3">サイズ3区分（年ごとの三分位）</option><option value="Maker">メーカー</option></select></label></div>' +
-      '<div class="row" id="e-x"><span class="note">外生の説明変数：</span>' + Core.XN.map(x => '<label class="chk"><input type="checkbox" data-x="' + x + '" checked>' + x + '</label>').join('') + '</div></div>' +
+      '<div class="row" id="e-x"><span class="note">外生の説明変数：</span>' + Core.XN.map(x => '<label class="chk"><input type="checkbox" data-x="' + x + '" checked>' + x + '</label>').join('') +
+      '<label class="chk"><input type="checkbox" id="e-fe">年ダミー（年FE）</label></div></div>' +
       '<div id="e-res"></div>' +
       '<div class="row"><button class="act" id="e-add">比較に追加</button><span class="note" id="e-msg"></span></div>' +
       '<h3>比較表</h3><div class="card scroll" id="e-cmp"></div>' +
@@ -688,7 +711,8 @@ code{font-family:'IBM Plex Mono',ui-monospace,monospace;font-size:.88em}
     $$('#e-model button', sec).forEach(b => b.onclick = () => { S.model = b.dataset.v; S.msg = ''; UPD.estimate(); });
     $$('#e-method button', sec).forEach(b => b.onclick = () => { S.method = b.dataset.v; S.msg = ''; UPD.estimate(); });
     $('#e-nest').onchange = e => { S.nest = e.target.value; S.msg = ''; UPD.estimate(); };
-    $$('#e-x input', sec).forEach(c => c.onchange = () => { S.x[c.dataset.x] = c.checked; S.msg = ''; UPD.estimate(); });
+    $$('#e-x input[data-x]', sec).forEach(c => c.onchange = () => { S.x[c.dataset.x] = c.checked; S.msg = ''; UPD.estimate(); });
+    $('#e-fe').onchange = e => { S.yearFE = e.target.checked; S.msg = ''; UPD.estimate(); };
     $('#e-add').onclick = () => {
       let e; try { e = mkEntry(curSpec(), S.nest); } catch (err) { S.msg = '推定できませんでした（' + err.message + '）'; UPD.estimate(); return; }
       if (comp.indexOf(e) >= 0) S.msg = 'すでに比較に入っています。';
@@ -708,7 +732,8 @@ code{font-family:'IBM Plex Mono',ui-monospace,monospace;font-size:.88em}
     $$('#e-method button').forEach(b => b.setAttribute('aria-pressed', b.dataset.v === S.method));
     $('#e-nestrow').style.display = S.model === 'nl' ? '' : 'none';
     $('#e-nest').value = S.nest;
-    $$('#e-x input').forEach(c => c.checked = S.x[c.dataset.x] !== false);
+    $$('#e-x input[data-x]').forEach(c => c.checked = S.x[c.dataset.x] !== false);
+    $('#e-fe').checked = !!S.yearFE;
     let cur = null, err = '';
     try { cur = mkEntry(curSpec(), S.nest); } catch (e) { err = e.message; }
     let h = '';
@@ -719,6 +744,7 @@ code{font-family:'IBM Plex Mono',ui-monospace,monospace;font-size:.88em}
         h += '<p class="note">第1段（price を外生X＋IVに回帰）：全説明変数の F = <span class="num">' + fmt(f.Fall, 2) + '</span>（df ' + f.df1 + ', ' + f.df2 + '）、除外された IV の F = <span class="num">' + fmt(f.Fexcl, 2) + '</span>（IV ' + f.dfExcl + '本、同分散）。';
         if (cur.est.firstStage.lis) { const g = cur.est.firstStage.lis; h += ' lis の第1段：全体 F = <span class="num">' + fmt(g.Fall, 2) + '</span>、除外 IV の F = <span class="num">' + fmt(g.Fexcl, 2) + '</span>。'; }
         h += ' 除外IVのFが小さい（目安は10未満）と弱操作変数が疑われます。</p>';
+        if (cur.est.ivDropped && cur.est.ivDropped.length) h += '<p class="note">年ダミーと共線のため除いた操作変数：' + cur.est.ivDropped.join('、') + '。</p>';
       }
     } else h = '<div class="warn">この設定では推定できませんでした（' + err + '）。外生Xかネストを変えてください。</div>';
     $('#e-res').innerHTML = h;
